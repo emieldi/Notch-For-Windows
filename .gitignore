@@ -1,0 +1,9 @@
+.tools/
+**/bin/
+**/obj/
+artifacts/
+TestResults/
+*.user
+.vs/
+docs/validation/generated-schema/
+docs/validation/local-*.json
