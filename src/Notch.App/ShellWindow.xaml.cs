@@ -7,6 +7,7 @@ using System.ComponentModel;
 using System.Windows.Controls.Primitives;
 using System.Windows.Threading;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 namespace Notch.App;
 
 public partial class ShellWindow : Window
@@ -25,6 +26,55 @@ public partial class ShellWindow : Window
     }
     internal void SetProfile(double width, double height, double radius) => Shell.SetProfile(width, height, radius);
     internal double ContentOpacity { get => ShellContent.Opacity; set => ShellContent.Opacity = value; }
+    // Capture the current blend once when retargeting. Reversals then start from
+    // exactly what is on screen, even halfway between two different layouts.
+    internal void CaptureOutgoingContent()
+    {
+        var width = ShellViewport.ActualWidth;
+        var height = ShellViewport.ActualHeight;
+        if (width <= 0 || height <= 0) return;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var bitmap = new RenderTargetBitmap((int)Math.Ceiling(width * dpi.DpiScaleX),
+            (int)Math.Ceiling(height * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+        bitmap.Render(ShellViewport);
+        bitmap.Freeze();
+        OutgoingContent.Source = bitmap;
+        OutgoingContent.Width = width;
+        OutgoingContent.Height = height;
+        OutgoingContent.Opacity = 1;
+        OutgoingContent.RenderTransform = Transform.Identity;
+    }
+    internal void BlendContent(double progress)
+    {
+        var reveal = Math.Clamp((progress - .08) / .82, 0, 1);
+        ContentOpacity = reveal * reveal * (3 - 2 * reveal);
+        OutgoingContent.Opacity = Math.Pow(1 - progress, 3);
+        ShellContent.RenderTransform = new ScaleTransform(.96 + .04 * progress, .92 + .08 * progress);
+    }
+    internal void FinishContentTransition()
+    {
+        ContentOpacity = 1;
+        ShellContent.RenderTransform = Transform.Identity;
+        OutgoingContent.Opacity = 0;
+        OutgoingContent.Source = null;
+    }
+    internal void SetNotification(IslandNotification? notification)
+    {
+        if (notification is null) return;
+        NotificationView.Height = notification.Height;
+        NotificationTitle.Text = notification.Title;
+        NotificationDetail.Text = notification.Detail;
+        var color = SystemParameters.HighContrast ? SystemColors.WindowTextBrush : notification.Kind == NotificationKind.Allowance
+            ? notification.Critical ? Brushes.Salmon : Brushes.Tan
+            : notification.Kind == NotificationKind.Input ? Brushes.Tan : (Brush)FindResource("Accent");
+        NotificationGlyph.Text = notification.Kind == NotificationKind.Ready ? "✓" : "!";
+        NotificationGlyph.Foreground = color;
+        NotificationTitle.Foreground = color;
+        NotificationProgress.Foreground = color;
+        NotificationProgress.Value = notification.RemainingPercent ?? 0;
+        NotificationProgress.Visibility = notification.RemainingPercent.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        System.Windows.Automation.AutomationProperties.SetName(NotificationView, notification.Title + ". " + notification.Detail);
+    }
     public ShellController? Controller { get; set; }
     public bool IsMenuOpen { get; private set; }
     public bool HasLoginPopup => MusicBrowser.HasLoginPopup;
@@ -41,6 +91,8 @@ public partial class ShellWindow : Window
         };
         MusicBrowser.ShortcutPressed += (key, modifiers) => Controller?.BrowserShortcut(key, modifiers);
         CollapseButton.Click += async (_, _) => { if (Controller is not null) await Controller.Collapse(); };
+        NotificationOpenButton.Click += (_, _) => Controller?.ExpandCodex();
+        NotificationDismissButton.Click += (_, _) => Controller?.DismissNotification();
     }
     private string? lastPillText;
     private string? pendingFocus;
@@ -140,11 +192,14 @@ public partial class ShellWindow : Window
             if (CloseDropdown(VisualTreeHelper.GetChild(root, i))) return true;
         return false;
     }
-    public void ShowState(bool expanded, bool preview)
+    public void ShowState(bool expanded, bool preview, bool notification = false)
     {
-        CompactView.Visibility = expanded || preview ? Visibility.Collapsed : Visibility.Visible;
-        PreviewView.Visibility = preview ? Visibility.Visible : Visibility.Collapsed;
+        CompactView.Visibility = expanded || preview || notification ? Visibility.Collapsed : Visibility.Visible;
+        PreviewView.Visibility = preview && !notification ? Visibility.Visible : Visibility.Collapsed;
         ExpandedView.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        NotificationView.Visibility = notification ? Visibility.Visible : Visibility.Collapsed;
+        NotificationView.VerticalAlignment = expanded ? VerticalAlignment.Bottom : VerticalAlignment.Top;
+        NotificationView.Margin = expanded ? new Thickness(12, 0, 12, 28) : new Thickness(0);
         if (Controller is null) Shell.BottomRadius = expanded ? 18 : 11;
     }
 }

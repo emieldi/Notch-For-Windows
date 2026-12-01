@@ -6,7 +6,8 @@
  </Window.Resources>
  <local:NotchBorder x:Name="Shell" Background="{DynamicResource Shell}" Padding="8,0,8,0" ClipToBounds="True">
   <Grid x:Name="ShellViewport">
-  <Grid x:Name="ShellContent">
+  <Image x:Name="OutgoingContent" IsHitTestVisible="False" HorizontalAlignment="Center" VerticalAlignment="Top" Stretch="Fill" Opacity="0" Panel.ZIndex="1"/>
+  <Grid x:Name="ShellContent" RenderTransformOrigin="0.5,0">
    <Grid x:Name="CompactView" Background="Transparent" Cursor="Hand" ToolTip="Open Notch · Ctrl+Alt+Space" AutomationProperties.Name="{Binding Pill.Text}">
     <Grid Margin="5,0"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
      <Grid Width="7" Margin="0,0,5,0" Visibility="{Binding Pill.IsCodex,Converter={StaticResource BoolVisible}}">
@@ -42,6 +43,16 @@
     </Button>
     <UniformGrid Grid.Row="3" Rows="1" VerticalAlignment="Bottom"><Button Focusable="False" Content="Tasks" Command="{Binding QuickTaskCommand}" FontSize="11" ToolTip="Open tasks"/><Button Focusable="False" Content="Notes" Command="{Binding QuickNoteCommand}" FontSize="11" Margin="0" ToolTip="Open notes"/></UniformGrid>
    </Grid>
+   <Border x:Name="NotificationView" Visibility="Collapsed" Panel.ZIndex="2" Background="{DynamicResource Shell}" CornerRadius="14" Padding="14,12" Height="112" VerticalAlignment="Top" AutomationProperties.LiveSetting="Assertive">
+    <Grid>
+     <Grid.ColumnDefinitions><ColumnDefinition Width="32"/><ColumnDefinition Width="*"/><ColumnDefinition Width="24"/></Grid.ColumnDefinitions>
+     <TextBlock x:Name="NotificationGlyph" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Top" Margin="0,2,0,0"/>
+     <Button x:Name="NotificationOpenButton" Grid.Column="1" Focusable="False" Style="{StaticResource QuietButton}" Padding="0" HorizontalContentAlignment="Stretch" VerticalAlignment="Top" VerticalContentAlignment="Top" AutomationProperties.Name="Open Codex overview">
+      <StackPanel><TextBlock x:Name="NotificationTitle" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"/><TextBlock x:Name="NotificationDetail" FontSize="11" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,5,0,0"/><ProgressBar x:Name="NotificationProgress" Maximum="100" Height="3" Margin="0,8,0,0" Visibility="Collapsed"/></StackPanel>
+     </Button>
+     <Button x:Name="NotificationDismissButton" Grid.Column="2" Focusable="False" Content="&#xE711;" Style="{StaticResource PreviewIcon}" Width="24" Height="24" VerticalAlignment="Top" ToolTip="Dismiss" AutomationProperties.Name="Dismiss notification"/>
+    </Grid>
+   </Border>
    <Grid x:Name="ExpandedView" Visibility="Collapsed">
     <Grid.RowDefinitions><RowDefinition Height="56"/><RowDefinition Height="48"/><RowDefinition Height="*"/><RowDefinition Height="24"/></Grid.RowDefinitions>
     <Border BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Margin="12,0"><ListBox x:Name="TopTabs" ItemsSource="{Binding Tabs}" SelectedIndex="{Binding SelectedTab}" ScrollViewer.VerticalScrollBarVisibility="Disabled" Margin="0,6" KeyboardNavigation.TabNavigation="Once"><ListBox.ItemsPanel><ItemsPanelTemplate><UniformGrid Rows="1"/></ItemsPanelTemplate></ListBox.ItemsPanel><ListBox.ItemTemplate><DataTemplate><StackPanel><Grid Height="20"><TextBlock Text="{Binding Glyph}" FontFamily="Segoe Fluent Icons" FontSize="16" HorizontalAlignment="Center" Visibility="{Binding IsCodex,Converter={StaticResource InverseVisible}}"/><Image Source="Assets/Codex.png" Width="20" Height="20" Stretch="Uniform" Visibility="{Binding IsCodex,Converter={StaticResource BoolVisible}}" AutomationProperties.Name="Codex logo"/></Grid><TextBlock Text="{Binding Label}" FontSize="10" HorizontalAlignment="Center" Margin="0,4,0,0"/></StackPanel></DataTemplate></ListBox.ItemTemplate><ListBox.ItemContainerStyle><Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}"><Setter Property="Padding" Value="0,2"/><Setter Property="Margin" Value="2,0"/><Setter Property="ToolTip"><Setter.Value><MultiBinding StringFormat="{}{0} · {1}"><Binding Path="Name"/><Binding Path="Shortcut"/></MultiBinding></Setter.Value></Setter><Setter Property="AutomationProperties.Name" Value="{Binding Name}"/></Style></ListBox.ItemContainerStyle></ListBox></Border>

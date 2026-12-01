@@ -12,7 +12,7 @@ public sealed class CodexActivityInbox(LocalStore store, SettingsStore settings,
     private readonly Channel<string> queue = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
     private static readonly JsonSerializerOptions Json = new() { Converters = { new JsonStringEnumConverter() } };
     public event Action? Changed;
-    public event Action? Completed;
+    public event Action<CodexEvent>? Completed;
     public bool HasObservedEvents { get; private set; }
     public string Status { get; private set; } = "Setup required · no trusted lifecycle hooks observed";
     public void Start()
@@ -69,7 +69,7 @@ public sealed class CodexActivityInbox(LocalStore store, SettingsStore settings,
                         lock (tracker) complete = tracker.Apply(e, DateTimeOffset.UtcNow, settings.Value.CompletionVerified);
                         HasObservedEvents = true;
                         Status = settings.Value.CompletionVerified ? "Lifecycle events connected" : "Limited mode · Codex stopped — check app";
-                        Changed?.Invoke(); if (complete) Completed?.Invoke();
+                        Changed?.Invoke(); if (complete) Completed?.Invoke(e);
                     }
                     File.Delete(file);
                 }

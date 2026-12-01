@@ -109,7 +109,7 @@ public partial class MainViewModel : ObservableObject, IAsyncDisposable
     [ObservableProperty, NotifyPropertyChangedFor(nameof(TemperatureSummary))] private string temperatureText = "Temperatures · Unavailable";
     public string TemperatureSummary => TemperatureText.StartsWith("Temperatures · Unavailable") ? "Temperature readings aren't available on this PC." : TemperatureText.StartsWith("Performance provider unavailable") ? "System readings are unavailable. Try reopening this tab." : TemperatureText;
     private Forecast? forecast;
-    public event Action<string, bool>? PopupRequested;
+    public event Action<IslandNotification>? PopupRequested;
     public event Action? SettingsRequested;
     public event Action? SettingsChanged;
     public event Action? CompletionAnimationRequested;
@@ -268,12 +268,8 @@ public partial class MainViewModel : ObservableObject, IAsyncDisposable
             if (!snapshot.Connected || snapshot.AccountScope is null) return;
             var alerts = warnings.Evaluate(snapshot, warningState, DateTimeOffset.UtcNow, Settings.WarningThreshold, Settings.CriticalThreshold, Suppressed || !Settings.WarningsEnabled);
             await store.SetCacheAsync("warning_state", snapshot.AccountScope, JsonSerializer.Serialize(warningState));
-            if (alerts.Count > 0)
-            {
-                var text = string.Join("\n", alerts.Take(2).Select(a => $"{a.Label}: {a.UsedPercent:0}% used · {a.ResetText}"));
-                if (alerts.Count > 2) text += $"\n+{alerts.Count - 2} other windows";
-                PopupRequested?.Invoke(text, true);
-            }
+            foreach (var alert in alerts.OrderByDescending(a => a.UsedPercent))
+                PopupRequested?.Invoke(IslandNotification.Allowance(alert));
         });
     }
     private void UpdateUsage()
@@ -304,8 +300,35 @@ public partial class MainViewModel : ObservableObject, IAsyncDisposable
         PreviewPercent = s.MostConstrained?.UsedPercent ?? 0;
         PreviewUsage = s.MostConstrained is { } quota ? $"{quota.RemainingPercent:0}% remaining · {quota.ResetText(now)}" + (!s.IsFresh(now) ? " · Stale" : "") : "Codex allowance · Unavailable";
     }
-    private void InboxChanged() => UI(UpdateCompact);
-    private void Completed() => UI(() => { UpdateCompact(); if (!Suppressed) CompletionAnimationRequested?.Invoke(); });
+    private readonly HashSet<string> attentionTurns = [];
+    private void InboxChanged() => UI(() =>
+    {
+        UpdateCompact();
+        TurnActivity[] attention;
+        lock (tracker) attention = tracker.Activities.Where(x => x.State == TurnState.NeedsAttention).ToArray();
+        var current = attention.Select(x => x.SessionId + "/" + x.TurnId).ToHashSet();
+        foreach (var turn in attention)
+        {
+            var key = turn.SessionId + "/" + turn.TurnId;
+            if (!attentionTurns.Contains(key) && !Suppressed && DateTimeOffset.UtcNow - turn.UpdatedUtc <= TimeSpan.FromSeconds(10))
+                PopupRequested?.Invoke(new(key, "Codex needs your input", "Review the request in Codex to continue.", NotificationKind.Input));
+        }
+        attentionTurns.IntersectWith(current);
+        attentionTurns.UnionWith(current);
+    });
+    internal bool IsNotificationCurrent(IslandNotification message)
+    {
+        if (message.Kind != NotificationKind.Input) return true;
+        lock (tracker) return tracker.Activities.Any(x => x.State == TurnState.NeedsAttention && x.SessionId + "/" + x.TurnId == message.Key);
+    }
+    private void Completed(CodexEvent completed) => UI(() =>
+    {
+        UpdateCompact();
+        if (Suppressed || DateTimeOffset.UtcNow - completed.OccurredAtUtc > TimeSpan.FromSeconds(10)) return;
+        CompletionAnimationRequested?.Invoke();
+        PopupRequested?.Invoke(new(completed.SessionId + "/" + completed.TurnId, "Codex is ready",
+            HasCodexActivity ? "A chat has finished. Other chats are still active." : "Your response is ready to review.", NotificationKind.Ready));
+    });
     public void Tick()
     {
         UpdateCompact();
@@ -335,7 +358,8 @@ public partial class MainViewModel : ObservableObject, IAsyncDisposable
         HasCodexActivity = active.Length > 0;
         PreviewCodex = active.Length > 0 ? $"{Pill.Text} · {Pill.Elapsed}" : inbox.HasObservedEvents ? "" : "Activity setup required";
         ActiveActivityRows = active.OrderByDescending(x => x.State == TurnState.NeedsAttention).Take(3).Select(x => $"{x.Label} · {(DateTimeOffset.UtcNow - x.StartedUtc).TotalMinutes:0}m").ToArray();
-        ActivityOverview = active.Length > 0 ? $"{active.Length} active chat{(active.Length == 1 ? "" : "s")}" : inbox.HasObservedEvents ? "No active chats" : "Activity setup required";
+        var unconfirmed = activities.GroupBy(x => x.SessionId).Any(chat => chat.MaxBy(x => x.StartedUtc)?.State == TurnState.Unknown);
+        ActivityOverview = active.Length > 0 ? $"{active.Length} active chat{(active.Length == 1 ? "" : "s")}" : unconfirmed ? "No recent Codex activity" : inbox.HasObservedEvents ? "No active chats" : "Activity setup required";
         MediaDot = active.Length > 0 && media.Selected?.Playing == true;
         PreviewTitle = active.Length > 0 ? $"Codex · {active.Length} active chat{(active.Length == 1 ? "" : "s")}" : media.Selected?.Playing == true ? media.Selected.Title : "Your workspace, close at hand";
         PreviewDetail = active.Length > 0 ? $"{active[0].Label} · {(DateTimeOffset.UtcNow - active.Min(x => x.StartedUtc)).TotalMinutes:0}m elapsed" + (media.Selected?.Playing == true ? " · Music playing" : "") : media.Selected is { } m ? $"{m.Artist} · {(m.Playing ? "Playing" : "Paused")}" : "Notes, tasks, music and more.";

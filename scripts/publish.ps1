@@ -1,4 +1,4 @@
-param([string]$OutputName = 'Notch-motion-win-x64')
+param([string]$OutputName = 'Notch-island-win-x64')
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/dotnet.ps1"
 if ($OutputName -notmatch '^[a-zA-Z0-9_-]+$') { throw 'OutputName must be a simple folder name.' }

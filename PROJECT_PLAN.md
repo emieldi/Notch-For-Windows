@@ -803,6 +803,15 @@ This revision supersedes the previous embedded Spotify choice. Spotify now shows
 
 Motion preference: Settings offers Follow Windows (the compatibility default), On, and Reduced. This user's requested animation setup uses On for Notch, retaining the Windows-wide preference and a Reduced option. A diagnostic-only smoke flag can exercise animated transitions without modifying Windows settings.
 
+## Continuous morphs and integrated alerts (2026-11-30)
+
+- Pill, hover, panel, and notification shapes share an interruptible, critically damped spring. Content overlaps during the morph, with a single captured outgoing blend on reversal and no empty fade interval. Snapshots are released when the transition settles.
+- The existing one-second shell tick recovers hover from the actual cursor when native resizing loses a routed mouse event. Dwell, leave tolerance, and explicit-collapse suppression still apply.
+- Temporary notices now live inside the notch rather than in a separate popup window. Verified completion says “Codex is ready”; a new permission request says “Codex needs your input.” Duplicate, suppressed, and historical events do not replay alerts.
+- Usage warnings name the limit, show the percentage remaining and reset time, and distinguish low allowance, almost reached, and reached. Input requests preempt warnings; queued notices resume when the request resolves. Hover pauses expiry, × dismisses, and clicking opens the Codex overview. An already expanded panel retains its size and receives a temporary banner.
+- Reduced motion and high contrast show the final state immediately. The portable build is `artifacts/Notch-island-win-x64.zip`.
+- Stale activity recovery: each chat has one current turn; a newer turn retires the previous one, and delayed callbacks cannot reopen a superseded turn. Five minutes without running activity changes it to unconfirmed rather than keeping the busy pill for four hours. Silence never produces a success notification; fresh hooks can resume the current turn.
+
 ## Compact clock, Codex hover overview, and Files removal (2026-11-27)
 
 This revision supersedes the earlier eight-tool and file-shelf requirements. The current tools are Notes, To-do, Music, Codex, Weather, Performance, and Saved text, with Ctrl+1 through Ctrl+7. A saved Files-tab selection falls back to Notes.

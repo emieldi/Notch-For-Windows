@@ -22,13 +22,16 @@ public sealed class ShellController : IDisposable
     private readonly DispatcherTimer tick = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer hover = new() { Interval = TimeSpan.FromMilliseconds(35) };
     private readonly DispatcherTimer displayRefresh = new() { Interval = TimeSpan.FromMilliseconds(120) };
+    private readonly DispatcherTimer notificationExpiry = new() { Interval = TimeSpan.FromMilliseconds(150) };
+    private readonly List<IslandNotification> pendingNotifications = [];
+    private IslandNotification? notification;
+    private long notificationStarted;
     private readonly Func<Point?> pointerPosition;
     private long? hoverStarted, leaveStarted;
     private readonly nint hwnd;
     private readonly HwndSource source;
     private readonly Forms.NotifyIcon tray;
     private SettingsWindow? settings;
-    private NotificationWindow? popup;
     private bool hidden, locked, fullscreen, preview, closing, waitForPointerExit;
     private double targetWidth = double.NaN, targetHeight = double.NaN;
     private double targetContentScale = 1;
@@ -36,8 +39,7 @@ public sealed class ShellController : IDisposable
     private int resizeVersion;
     private bool configuringTransition;
     private double fromWidth, fromHeight, fromRadius = 11, targetRadius = 11;
-    private double targetDesignWidth, targetDesignHeight, outgoingOpacity;
-    private bool contentSwitched;
+    private (bool Expanded, bool Preview, IslandNotification? Notification) targetState;
     private double visibleRadius = 11;
     internal double VisibleWidth { get; private set; }
     internal double VisibleHeight { get; private set; }
@@ -64,6 +66,13 @@ public sealed class ShellController : IDisposable
         window.PreviewKeyDown += KeyDown;
         window.Closing += (_, e) => { if (!closing) { e.Cancel = true; _ = Collapse(); } };
         hover.Tick += (_, _) => UpdateHover();
+        notificationExpiry.Tick += (_, _) =>
+        {
+            if (notification is null) { notificationExpiry.Stop(); return; }
+            if (!vm.IsNotificationCurrent(notification)) { DismissNotification(); return; }
+            if (PointerInside(VisibleWidth, VisibleHeight)) notificationStarted = Stopwatch.GetTimestamp();
+            if (Stopwatch.GetElapsedTime(notificationStarted) >= notification.Duration) DismissNotification();
+        };
         displayRefresh.Tick += (_, _) => RefreshDisplay();
         tick.Tick += (_, _) => Tick(); tick.Start();
         SystemEvents.SessionSwitch += SessionSwitch; SystemEvents.PowerModeChanged += PowerChanged; SystemEvents.DisplaySettingsChanged += DisplayChanged;
@@ -84,8 +93,9 @@ public sealed class ShellController : IDisposable
     }
     private void UpdateHover()
     {
-        if (closing || hidden || vm.Suppressed || vm.Expanded) { ResetHover(); return; }
-        if (pointerPosition() is not { } point || !NativeWindow.GetWindowRect(hwnd, out var bounds)) return;
+        if (closing || hidden || vm.Suppressed || vm.Expanded || notification is not null) { ResetHover(); return; }
+        if (pointerPosition() is not { } point || !NativeWindow.GetWindowRect(hwnd, out var bounds))
+        { hoverStarted = leaveStarted = null; return; }
         var scale = NativeWindow.GetDpiForWindow(hwnd) / 96d;
         var x = (point.X - (bounds.Left + bounds.Right) / 2d) / scale;
         var y = (point.Y - bounds.Top) / scale;
@@ -102,10 +112,13 @@ public sealed class ShellController : IDisposable
             if (!inside) { waitForPointerExit = false; ResetHover(); }
             return;
         }
-        if (!preview && inside)
+        // Diagnostic cursors are synthetic; their hit test must not depend on
+        // whichever real desktop window happens to cover that screen position.
+        if (!preview && inside && !diagnosticMode)
             inside = NativeWindow.WindowFromPoint(new((int)point.X, (int)point.Y)) == hwnd;
         if (inside)
         {
+            hover.Start();
             leaveStarted = null;
             if (preview) return;
             hoverStarted ??= Stopwatch.GetTimestamp();
@@ -123,6 +136,13 @@ public sealed class ShellController : IDisposable
             ResetHover(); preview = false; Compact();
         }
     }
+    private bool PointerInside(double width, double height)
+    {
+        if (pointerPosition() is not { } point || !NativeWindow.GetWindowRect(hwnd, out var bounds)) return false;
+        var scale = NativeWindow.GetDpiForWindow(hwnd) / 96d;
+        return Math.Abs(point.X - (bounds.Left + bounds.Right) / 2d) <= width * scale / 2
+            && point.Y >= bounds.Top && point.Y <= bounds.Top + height * scale;
+    }
     private void Dispatch(Action action) => window.Dispatcher.BeginInvoke(action);
     private bool HasOwnedForeground()
     {
@@ -133,10 +153,10 @@ public sealed class ShellController : IDisposable
     {
         if (e.PropertyName == nameof(vm.Pill))
         {
-            if (!vm.Expanded && !preview) Resize(vm.Pill.Width,vm.Pill.Height,true);
+            if (!vm.Expanded && !preview && notification is null) Resize(vm.Pill.Width,vm.Pill.Height,true);
         }
         if (e.PropertyName is nameof(vm.MusicExpanded) or nameof(vm.SelectedTab) && vm.Expanded) ResizeExpanded();
-        if (e.PropertyName == nameof(vm.PreviewHeight) && preview && !vm.Expanded) Resize(PreviewWidth,vm.PreviewHeight,true);
+        if (e.PropertyName == nameof(vm.PreviewHeight) && preview && !vm.Expanded && notification is null) Resize(PreviewWidth,vm.PreviewHeight,true);
     }
     private void Tick()
     {
@@ -147,11 +167,14 @@ public sealed class ShellController : IDisposable
         if (vm.Suppressed != suppress)
         {
             vm.Suppressed = suppress;
-            if (suppress) { popup?.Close(); popup = null; _ = Collapse(); window.Hide(); }
+            if (suppress) { ClearNotifications(); _ = Collapse(); window.Hide(); }
             else if (!hidden) { window.Show(); Compact(); }
         }
         if (vm.Suppressed) return;
         vm.Tick();
+        // A transparent HWND resize can lose WPF's next MouseEnter. Recover from
+        // the actual cursor on the existing slow tick, then poll only while hot.
+        if (!hover.IsEnabled && (!diagnosticMode || pointerPosition() is not null)) UpdateHover();
     }
     private void SessionSwitch(object sender, SessionSwitchEventArgs e) => Dispatch(() =>
     {
@@ -180,6 +203,7 @@ public sealed class ShellController : IDisposable
         // fitting and anchoring the notch in the new monitor's coordinate system.
         window.InvalidateMeasure();
         if (vm.Expanded) ResizeExpanded();
+        else if (notification is not null) Resize(360, notification.Height, false);
         else if (preview) Resize(PreviewWidth, vm.PreviewHeight, false);
         else Resize(vm.Pill.Width, vm.Pill.Height, false);
         Reposition(); displayStamp = ReadDisplayStamp();
@@ -220,7 +244,7 @@ public sealed class ShellController : IDisposable
     {
         Trace($"expand requested; locked={locked}, fullscreen={fullscreen}");
         if (locked || fullscreen) return;
-        hidden = false; ResetHover(); preview = false; waitForPointerExit = false; popup?.Close(); popup = null;
+        hidden = false; ResetHover(); preview = false; waitForPointerExit = false; ClearNotifications();
         vm.Expanded = true; NativeWindow.SetNoActivate(hwnd, false); window.Show(); ResizeExpanded(); window.Activate(); window.Focus();
         _ = vm.ForegroundOpenedAsync();
         Trace($"expanded; visible={window.IsVisible}, bounds={window.Width}x{window.Height}");
@@ -238,7 +262,8 @@ public sealed class ShellController : IDisposable
     }
     private void Compact()
     {
-        Resize(vm.Pill.Width,vm.Pill.Height,true);
+        if (notification is not null) Resize(360,notification.Height,true);
+        else Resize(vm.Pill.Width,vm.Pill.Height,true);
     }
     private void Resize(double w, double h, bool animate)
     {
@@ -248,32 +273,35 @@ public sealed class ShellController : IDisposable
         var fit = ViewportFit.Within(w, h, screen.Bounds.Width / dpiScale,
             (Math.Min(screen.Bounds.Bottom, screen.WorkingArea.Bottom) - screen.Bounds.Top) / dpiScale);
         w = fit.Width; h = fit.Height;
-        if (targetWidth == w && targetHeight == h && targetContentScale == fit.Scale)
+        var state = (vm.Expanded, preview, notification);
+        if (targetWidth == w && targetHeight == h && targetContentScale == fit.Scale && targetState == state)
         {
             if (!animate || !Motion.Allowed) FinishResize();
             return;
         }
-        // Keep the outgoing layout until it has faded out, then arrange the new
-        // content once. The native window stays fixed throughout the morph.
+        var blend = animate && Motion.Allowed && VisibleWidth > 0 && VisibleHeight > 0;
+        if (blend) window.CaptureOutgoingContent();
         fromWidth = VisibleWidth; fromHeight = VisibleHeight;
         fromRadius = visibleRadius;
-        outgoingOpacity = window.ContentOpacity;
-        contentSwitched = false;
         configuringTransition=true;
         window.BeginAnimation(ShellWindow.TransitionProgressProperty, null);
         window.SetValue(ShellWindow.TransitionProgressProperty, 0d);
         configuringTransition=false;
-        targetWidth=w; targetHeight=h; targetContentScale=fit.Scale; targetRadius=(vm.Expanded ? 18 : 11) * fit.Scale;
-        targetDesignWidth=designWidth; targetDesignHeight=designHeight;
+        targetWidth=w; targetHeight=h; targetContentScale=fit.Scale; targetRadius=(vm.Expanded ? 22 : preview || notification is not null ? 20 : 11) * fit.Scale;
+        targetState = state;
         var version=++resizeVersion;
         window.SetTransitioning(true);
-        if (!animate || !Motion.Allowed || fromWidth == w && fromHeight == h)
+        window.ContentOpacity=0;
+        window.SetNotification(notification);
+        window.ShowState(vm.Expanded, preview, notification is not null);
+        window.SetViewport(designWidth,designHeight,targetContentScale);
+        if (!blend)
         { FinishResize(); return; }
         window.Width = Math.Max(window.Width,Math.Max(fromWidth,w));
         window.Height = Math.Max(window.Height,Math.Max(fromHeight,h));
         window.UpdateLayout();
         Reposition(); RenderTransition(0);
-        var animation = new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(w > fromWidth || h > fromHeight ? 240 : 200));
+        var animation = new DoubleAnimation(0,1,TimeSpan.FromMilliseconds(w > fromWidth || h > fromHeight ? 280 : 230));
         animation.Completed += (_, _) =>
         {
             if(version!=resizeVersion) return;
@@ -285,27 +313,15 @@ public sealed class ShellController : IDisposable
     {
         if (configuringTransition || double.IsNaN(targetWidth)) return;
         progress=Math.Clamp(progress,0,1);
-        // A smooth start and stop with no overshoot. Content uses the same clock,
-        // so rapid reversals cannot leave independent reveal animations running.
-        var eased=progress*progress*(3-2*progress);
+        // A critically damped spring settles into the destination without a size
+        // overshoot. Silhouette and both content layers share this one clock.
+        const double spring = 7.5;
+        var eased=(1-(1+spring*progress)*Math.Exp(-spring*progress))/(1-(1+spring)*Math.Exp(-spring));
         VisibleWidth=fromWidth+(targetWidth-fromWidth)*eased;
         VisibleHeight=fromHeight+(targetHeight-fromHeight)*eased;
         visibleRadius=fromRadius+(targetRadius-fromRadius)*eased;
         window.SetProfile(VisibleWidth,VisibleHeight,visibleRadius);
-        if (progress < .25) window.ContentOpacity=outgoingOpacity*(1-progress/.25);
-        else
-        {
-            SwitchContent();
-            window.ContentOpacity=Math.Clamp((progress-.6)/.4,0,1);
-        }
-    }
-    private void SwitchContent()
-    {
-        if (contentSwitched) return;
-        window.ContentOpacity=0;
-        window.ShowState(vm.Expanded,preview);
-        window.SetViewport(targetDesignWidth,targetDesignHeight,targetContentScale);
-        contentSwitched=true;
+        window.BlendContent(eased);
     }
     private void FinishResize()
     {
@@ -313,7 +329,7 @@ public sealed class ShellController : IDisposable
         window.BeginAnimation(ShellWindow.TransitionProgressProperty,null);
         window.SetValue(ShellWindow.TransitionProgressProperty,1d);
         configuringTransition=false;
-        SwitchContent(); window.ContentOpacity=1;
+        window.FinishContentTransition();
         VisibleWidth=targetWidth; VisibleHeight=targetHeight; visibleRadius=fromRadius=targetRadius;
         window.Width=targetWidth; window.Height=targetHeight;
         window.UpdateLayout();
@@ -332,7 +348,7 @@ public sealed class ShellController : IDisposable
     public void ToggleHidden()
     {
         hidden = !hidden;
-        if (hidden) { _ = Collapse(); popup?.Close(); window.Hide(); }
+        if (hidden) { ClearNotifications(); _ = Collapse(); window.Hide(); }
         else if (!vm.Suppressed) { window.Show(); Compact(); }
     }
     private async void KeyDown(object sender, KeyEventArgs e)
@@ -360,12 +376,47 @@ public sealed class ShellController : IDisposable
         if (settings is not null) { settings.Activate(); return; }
         settings = new SettingsWindow(vm) { Owner = window }; settings.Closed += (_, _) => settings = null; settings.Show(); settings.Activate();
     }
-    private void ShowPopup(string text, bool codex)
+    private void ShowPopup(IslandNotification message)
     {
         if (vm.Suppressed || hidden) return;
-        popup?.Close(); popup = new NotificationWindow(text, vm.Settings.Monitor);
-        popup.OpenRequested += () => { if (codex) ExpandCodex(); else Expand(); };
-        popup.Show();
+        pendingNotifications.RemoveAll(x => !vm.IsNotificationCurrent(x));
+        if (notification is not null && !vm.IsNotificationCurrent(notification)) notification = null;
+        if (notification is not null && message.Key != notification.Key && message.Priority <= notification.Priority)
+        {
+            QueueNotification(message);
+            return;
+        }
+        if (notification is not null && notification.Key != message.Key && notification.Kind == NotificationKind.Allowance)
+            QueueNotification(notification);
+        pendingNotifications.RemoveAll(x => x.Key == message.Key);
+        notification = message;
+        notificationStarted = Stopwatch.GetTimestamp();
+        ResetHover(); preview = false;
+        notificationExpiry.Start();
+        if (vm.Expanded) ResizeExpanded(); else Compact();
+    }
+    public void DismissNotification()
+    {
+        pendingNotifications.RemoveAll(x => !vm.IsNotificationCurrent(x));
+        notification = pendingNotifications.OrderByDescending(x => x.Priority).FirstOrDefault();
+        if (notification is not null) pendingNotifications.Remove(notification);
+        notificationStarted = Stopwatch.GetTimestamp();
+        if (notification is null) notificationExpiry.Stop();
+        if (vm.Expanded) ResizeExpanded(); else Compact();
+        if (notification is null)
+        {
+            waitForPointerExit = true;
+            if (!diagnosticMode || pointerPosition() is not null) hover.Start();
+        }
+    }
+    private void QueueNotification(IslandNotification message)
+    {
+        pendingNotifications.RemoveAll(x => x.Key == message.Key);
+        if (pendingNotifications.Count < 8) pendingNotifications.Add(message);
+    }
+    private void ClearNotifications()
+    {
+        notificationExpiry.Stop(); notification = null; pendingNotifications.Clear();
     }
     public async Task Exit()
     {
@@ -376,7 +427,7 @@ public sealed class ShellController : IDisposable
     public void Dispose()
     {
         closing=true;
-        tick.Stop(); displayRefresh.Stop(); ResetHover(); popup?.Close(); settings?.Close(); window.DisposeBrowsers();
+        tick.Stop(); displayRefresh.Stop(); ResetHover(); ClearNotifications(); settings?.Close(); window.DisposeBrowsers();
         window.BeginAnimation(ShellWindow.TransitionProgressProperty,null);
         NativeWindow.UnregisterHotKey(hwnd, 1); NativeWindow.UnregisterHotKey(hwnd, 2); source.RemoveHook(Hook);
         SystemEvents.SessionSwitch -= SessionSwitch; SystemEvents.PowerModeChanged -= PowerChanged; SystemEvents.DisplaySettingsChanged -= DisplayChanged;

@@ -32,6 +32,15 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
         thread.SetApartmentState(ApartmentState.STA); thread.Start(); return ready.Task;
     });
     private static async Task OnUi(Func<Task> action) => await (await Ui.Value).InvokeAsync(action).Task.Unwrap();
+    private static void RenderWindow(Window window,string name)
+    {
+        var output=Environment.GetEnvironmentVariable("NOTCH_UI_RENDER_DIR");
+        if(output is null) return;
+        Directory.CreateDirectory(output);
+        var bitmap=new RenderTargetBitmap((int)Math.Ceiling(window.ActualWidth*2),(int)Math.Ceiling(window.ActualHeight*2),192,192,PixelFormats.Pbgra32);
+        bitmap.Render(window);var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var file=File.Create(Path.Combine(output,name+"-200.png"));encoder.Save(file);
+    }
 
     [Fact] public async Task PreviewControlsRouteOnlyExplicitNavigationAndRetainExactCopiedText() => await OnUi(async () =>
     {
@@ -359,21 +368,26 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
         Assert.Same(editor,vm.SelectedNote);Assert.Same(input,window.FindName("NoteBody"));
         Assert.Equal("Keep this exact draft.\n ",vm.SelectedNote!.Text);window.Close();
     });
-    [Fact] public async Task ConfirmedCompletionRequestsOneTinyAnimationAndNoPopup() => await OnUi(async () =>
+    [Fact] public async Task OnlyVerifiedCompletionRequestsOneReadyNotification() => await OnUi(async () =>
     {
         await using var context=await Context.Create();context.Settings.Value.CompletionVerified=true;context.Inbox.Start();
-        var animations=0;var popups=0;context.Vm.CompletionAnimationRequested+=()=>animations++;context.Vm.PopupRequested+=(_,_)=>popups++;
-        async Task Send(ActivityKind kind,string id)
+        var animations=0;var popups=new List<IslandNotification>();context.Vm.CompletionAnimationRequested+=()=>animations++;context.Vm.PopupRequested+=popups.Add;
+        async Task Send(ActivityKind kind,string id,string turn="t",DateTimeOffset? at=null)
         {
-            var e=new CodexEvent(1,id,kind==ActivityKind.ConfirmedCompletion?"codex-notify":"codex-hook","s","t",DateTimeOffset.UtcNow,kind);
+            var e=new CodexEvent(1,id,kind==ActivityKind.ConfirmedCompletion?"codex-notify":"codex-hook","s",turn,at??DateTimeOffset.UtcNow,kind);
             await File.WriteAllTextAsync(Path.Combine(context.Store.EventRoot,id+".json"),System.Text.Json.JsonSerializer.Serialize(e));
             for(var i=0;i<50 && File.Exists(Path.Combine(context.Store.EventRoot,id+".json"));i++) await Task.Delay(20);
             await Task.Delay(30);
         }
         await Send(ActivityKind.PromptSubmitted,"start");Assert.True(context.Vm.Pill.IsWorking);
         await Send(ActivityKind.Stop,"stop");Assert.False(context.Vm.Pill.IsCompleted);Assert.Equal(0,animations);
-        await Send(ActivityKind.ConfirmedCompletion,"done");Assert.True(context.Vm.Pill.IsCompleted);Assert.Equal(1,animations);Assert.Equal(0,popups);
-        await Send(ActivityKind.ConfirmedCompletion,"duplicate");Assert.Equal(1,animations);
+        await Send(ActivityKind.ConfirmedCompletion,"done");Assert.True(context.Vm.Pill.IsCompleted);Assert.Equal(1,animations);Assert.Equal(NotificationKind.Ready,Assert.Single(popups).Kind);
+        await Send(ActivityKind.ConfirmedCompletion,"duplicate");Assert.Equal(1,animations);Assert.Single(popups);
+        await Send(ActivityKind.ConfirmedCompletion,"old","old-turn",DateTimeOffset.UtcNow.AddMinutes(-1));Assert.Equal(1,animations);Assert.Single(popups);
+        context.Vm.Suppressed=true;
+        await Send(ActivityKind.PermissionRequest,"suppressed-input","suppressed-turn");
+        await Send(ActivityKind.ConfirmedCompletion,"suppressed-ready","suppressed-turn");Assert.Single(popups);
+        context.Vm.Suppressed=false;context.Vm.Tick();Assert.Single(popups);
     });
     [Fact] public async Task MotionPreferenceCanEnableNotchWithoutChangingWindows() => await OnUi(async () =>
     {
@@ -447,7 +461,7 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
     [Theory]
     [InlineData(MotionMode.On)]
     [InlineData(MotionMode.Reduced)]
-    public async Task ShellSwapsContentWhileInvisibleAndKeepsTheOutgoingLayoutUntilThen(MotionMode motion) => await OnUi(async () =>
+    public async Task ShellCrossfadesLayoutsWithoutAnEmptyFrameAndClearsSnapshots(MotionMode motion) => await OnUi(async () =>
     {
         await using var context=await Context.Create();context.Settings.Value.MotionMode=motion;
         var window=new ShellWindow { DataContext=context.Vm };window.Show();
@@ -463,8 +477,11 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
             controller.Expand();
             if(motion==MotionMode.On && !SystemParameters.HighContrast)
             {
-                Assert.Equal(Visibility.Visible,compact.Visibility);
-                Assert.Equal(52,content.Width);
+                var outgoing=(Image)window.FindName("OutgoingContent");
+                Assert.NotNull(outgoing.Source);Assert.Equal(1,outgoing.Opacity);
+                Assert.Equal(504,content.Width);
+                await Task.Delay(70);
+                Assert.True(content.Opacity>0);Assert.True(outgoing.Opacity>0);
             }
             await Task.Delay(320);
             Assert.Equal(Visibility.Visible,expanded.Visibility);Assert.Equal(504,content.Width);Assert.Equal(1,content.Opacity);
@@ -472,6 +489,7 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
             Assert.Equal(Visibility.Visible,compact.Visibility);Assert.Equal(52,content.Width);Assert.Equal(1,content.Opacity);
             Assert.Equal(2,swaps.Count);Assert.All(swaps,opacity=>Assert.Equal(0,opacity));
             Assert.False(compact.RenderTransform is TranslateTransform);Assert.False(expanded.RenderTransform is TranslateTransform);
+            Assert.Null(((Image)window.FindName("OutgoingContent")).Source);
             context.Vm.QuickTaskCommand.Execute(null);await Task.Delay(320);
             Assert.Same(window.FindName("TaskInput"),Keyboard.FocusedElement);
         }
@@ -566,19 +584,21 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
         }
         finally {controller.Dispose();window.Close();}
     });
-    [Fact] public async Task ActivityRemainsOnlyInThePillAcrossUpdatesAndVisibilityChanges() => await OnUi(async () =>
+    [Fact] public async Task ActivityAlertsMorphWithinTheShellAndNeverCreateAnotherWindow() => await OnUi(async () =>
     {
         await using var context=await Context.Create(); context.Settings.Value.CompletionVerified=true;context.Inbox.Start();
         var window=new ShellWindow { DataContext=context.Vm }; window.Show();
         using var controller=new ShellController(window,context.Vm,diagnosticMode:true);
-        void NoPopup()=>Assert.Empty(Application.Current.Windows.OfType<NotificationWindow>());
+        var card=(Border)window.FindName("NotificationView");
+        var title=(TextBlock)window.FindName("NotificationTitle");
+        void NoPopup()=>Assert.Single(Application.Current.Windows.OfType<ShellWindow>());
         async Task Send(ActivityKind kind,ActivityPhase phase=ActivityPhase.Working)
         {
             var id=Guid.NewGuid().ToString("N");var path=Path.Combine(context.Store.EventRoot,id);
             var e=new CodexEvent(1,id,kind==ActivityKind.ConfirmedCompletion?"codex-notify":"codex-hook","popup-session","popup-turn",DateTimeOffset.UtcNow,kind,phase);
             await File.WriteAllTextAsync(path+".tmp",System.Text.Json.JsonSerializer.Serialize(e));File.Move(path+".tmp",path+".json");
             for(var i=0;i<150 && File.Exists(path+".json");i++) await Task.Delay(20);
-            Assert.False(File.Exists(path+".json"),"The lifecycle inbox must consume the event before checking its UI state.");
+            Assert.False(File.Exists(path+".json"),"The lifecycle inbox must consume the event before checking its UI state. " + context.Inbox.Status);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         }
         try
@@ -588,10 +608,102 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
             await Send(ActivityKind.PromptSubmitted);NoPopup();Assert.True(context.Vm.Pill.IsWorking);Assert.True(context.Vm.MediaDot);
             await Send(ActivityKind.Activity,ActivityPhase.Editing);NoPopup();Assert.Contains("Editing",context.Vm.Pill.Text);
             await Send(ActivityKind.PermissionRequest);NoPopup();Assert.True(context.Vm.Pill.IsAttention);Assert.True(context.Vm.MediaDot);
+            await Task.Delay(320);Assert.Equal(Visibility.Visible,card.Visibility);Assert.Equal("Codex needs your input",title.Text);Assert.Equal(360,window.Width);Assert.False(context.Vm.Expanded);
+            RenderWindow(window,"island-input");
+            // Repeated attention events do not show the same request again.
+            controller.DismissNotification();await Send(ActivityKind.PermissionRequest);await Task.Delay(280);Assert.Equal(Visibility.Collapsed,card.Visibility);
             controller.Expand();NoPopup();
             await controller.Collapse();NoPopup();
             controller.ToggleHidden();NoPopup();controller.ToggleHidden();NoPopup();
             await Send(ActivityKind.ConfirmedCompletion);NoPopup();Assert.True(context.Vm.Pill.IsCompleted);
+            await Task.Delay(320);Assert.Equal(Visibility.Visible,card.Visibility);Assert.Equal("Codex is ready",title.Text);
+            RenderWindow(window,"island-ready");
+            ((Button)window.FindName("NotificationOpenButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));await Task.Delay(320);
+            Assert.True(context.Vm.Expanded);Assert.Equal(3,context.Vm.SelectedTab);Assert.Equal(Visibility.Collapsed,card.Visibility);
+        }
+        finally {controller.Dispose();window.Close();}
+    });
+    [Theory]
+    [InlineData(MotionMode.On)]
+    [InlineData(MotionMode.Reduced)]
+    public async Task HoverRecoversWithoutMouseEnterAfterAResize(MotionMode motion) => await OnUi(async () =>
+    {
+        await using var context=await Context.Create();context.Settings.Value.MotionMode=motion;
+        var window=new ShellWindow {DataContext=context.Vm};window.Show();Point? pointer=null;
+        using var controller=new ShellController(window,context.Vm,diagnosticMode:true,pointerPosition:()=>pointer);
+        var handle=new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        var preview=(Grid)window.FindName("PreviewView");
+        Point At(double x,double y)
+        {
+            Assert.True(NativeWindow.GetWindowRect(handle,out var bounds));var scale=NativeWindow.GetDpiForWindow(handle)/96d;
+            return new((bounds.Left+bounds.Right)/2d+x*scale,bounds.Top+y*scale);
+        }
+        try
+        {
+            await Task.Delay(300);pointer=At(0,10);
+            // Deliberately omit the routed event that WPF can lose on HWND changes.
+            await Task.Delay(1550);Assert.Equal(Visibility.Visible,preview.Visibility);
+            pointer=At(500,200);await Task.Delay(500);Assert.Equal(Visibility.Collapsed,preview.Visibility);
+            pointer=At(0,10);await Task.Delay(1550);Assert.Equal(Visibility.Visible,preview.Visibility);
+        }
+        finally {controller.Dispose();window.Close();}
+    });
+    [Fact] public async Task AllowanceWarningsClearlyShowRemainingUsageAndMorphBackOnDismiss() => await OnUi(async () =>
+    {
+        await using var context=await Context.Create();context.Settings.Value.MotionMode=MotionMode.On;
+        var window=new ShellWindow {DataContext=context.Vm};window.Show();
+        using var controller=new ShellController(window,context.Vm,diagnosticMode:true);
+        var messages=new List<IslandNotification>();context.Vm.PopupRequested+=messages.Add;
+        var now=DateTimeOffset.UtcNow;
+        var quota=new QuotaWindow("short","Codex","5-hour",92,300,now.AddHours(2));
+        try
+        {
+            context.Usage.Set(new("warning-test","Account usage",[quota],new(null,null,null),now,"Connected",true));
+            for(var i=0;i<100 && messages.Count==0;i++) await Task.Delay(20);
+            await Task.Delay(320);
+            Assert.Equal("Codex limit almost reached",Assert.Single(messages).Title);
+            Assert.Equal(8,messages[0].RemainingPercent);Assert.Contains("8% remaining",messages[0].Detail);Assert.Contains("Resets in",messages[0].Detail);
+            var card=(Border)window.FindName("NotificationView");Assert.Equal(Visibility.Visible,card.Visibility);
+            Assert.Equal(360,window.Width);Assert.Equal(112,window.Height);Assert.False(context.Vm.Expanded);
+            var progress=(ProgressBar)window.FindName("NotificationProgress");Assert.Equal(8,progress.Value);
+            RenderWindow(window,"island-allowance");
+            ((Button)window.FindName("NotificationDismissButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));await Task.Delay(280);
+            Assert.Equal(Visibility.Collapsed,card.Visibility);Assert.Equal(context.Vm.Pill.Width,window.Width);Assert.Equal(1,((Grid)window.FindName("ShellContent")).Opacity);
+            // One fresh provider sample above the same threshold must not repeat the warning.
+            context.Usage.Set(context.Usage.Snapshot with {FetchedUtc=DateTimeOffset.UtcNow});await Task.Delay(100);Assert.Single(messages);
+            controller.Expand();await Task.Delay(320);
+            quota=quota with {Key="week",Label="7-day",DurationMinutes=10080,UsedPercent=100};
+            context.Usage.Set(context.Usage.Snapshot with {Windows=[quota],FetchedUtc=DateTimeOffset.UtcNow});
+            for(var i=0;i<100 && messages.Count<2;i++) await Task.Delay(20);
+            await Task.Delay(320);Assert.Equal("Codex limit reached",messages[1].Title);Assert.Equal(520,window.Width);Assert.True(context.Vm.Expanded);Assert.Equal(Visibility.Visible,card.Visibility);
+        }
+        finally {controller.Dispose();window.Close();}
+    });
+    [Fact] public async Task AllowanceAlertYieldsToInputAndReturnsWhenThatRequestIsResolved() => await OnUi(async () =>
+    {
+        await using var context=await Context.Create();context.Settings.Value.CompletionVerified=true;context.Settings.Value.MotionMode=MotionMode.On;context.Inbox.Start();
+        var window=new ShellWindow {DataContext=context.Vm};window.Show();
+        using var controller=new ShellController(window,context.Vm,diagnosticMode:true);
+        var title=(TextBlock)window.FindName("NotificationTitle");var card=(Border)window.FindName("NotificationView");
+        async Task Send(ActivityKind kind)
+        {
+            var id=Guid.NewGuid().ToString("N");var path=Path.Combine(context.Store.EventRoot,id+".json");
+            var e=new CodexEvent(1,id,"codex-hook","priority","turn",DateTimeOffset.UtcNow,kind);
+            await File.WriteAllTextAsync(path,System.Text.Json.JsonSerializer.Serialize(e));
+            for(var i=0;i<150 && File.Exists(path);i++) await Task.Delay(20);
+            Assert.False(File.Exists(path));await Task.Delay(350);
+        }
+        try
+        {
+            var now=DateTimeOffset.UtcNow;
+            context.Usage.Set(new("priority-test","Account usage",[new("short","Codex","5-hour",92,300,now.AddHours(2))],new(null,null,null),now,"Connected",true));
+            for(var i=0;i<100 && title.Text!="Codex limit almost reached";i++) await Task.Delay(20);
+            await Send(ActivityKind.PermissionRequest);Assert.Equal("Codex needs your input",title.Text);
+            // Resolving this specific request restores the interrupted warning.
+            await Send(ActivityKind.Activity);Assert.Equal("Codex limit almost reached",title.Text);
+            // Replacing a notice of the same size still blends its contents.
+            controller.DismissNotification();await Task.Delay(280);Assert.Equal(Visibility.Collapsed,card.Visibility);
+            Assert.Equal(168,window.Width);Assert.True(context.Vm.Pill.IsWorking);
         }
         finally {controller.Dispose();window.Close();}
     });
@@ -655,6 +767,37 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
         Assert.Empty(vm.PreviewQuotas);Assert.Equal("Not connected",vm.PreviewUsageStatus);Render("offline");
         context.Usage.Set(snapshot with {Windows=[]});Assert.Equal("Unavailable",vm.PreviewUsageStatus);Render("unavailable");
         vm.PreviewClosed();window.Close();
+    });
+    [Fact] public async Task MissingStopFromAnOlderTurnCannotKeepThePillActiveAfterTheCurrentTurnStops() => await OnUi(async () =>
+    {
+        await using var context=await Context.Create();context.Settings.Value.MotionMode=MotionMode.On;context.Inbox.Start();
+        var window=new ShellWindow {DataContext=context.Vm};window.Show();
+        using var controller=new ShellController(window,context.Vm,diagnosticMode:true);
+        var notifications=new List<IslandNotification>();context.Vm.PopupRequested+=notifications.Add;
+        async Task Send(ActivityKind kind,string turn,DateTimeOffset? at=null)
+        {
+            var id=Guid.NewGuid().ToString("N");var path=Path.Combine(context.Store.EventRoot,id);
+            var e=new CodexEvent(1,id,"codex-hook","one-chat",turn,at??DateTimeOffset.UtcNow,kind);
+            await File.WriteAllTextAsync(path+".tmp",System.Text.Json.JsonSerializer.Serialize(e));File.Move(path+".tmp",path+".json");
+            for(var i=0;i<150 && File.Exists(path+".json");i++) await Task.Delay(20);
+            Assert.False(File.Exists(path+".json"));await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        }
+        try
+        {
+            await Send(ActivityKind.PromptSubmitted,"historical",DateTimeOffset.UtcNow.AddHours(-2).AddMinutes(-41));
+            Assert.True(context.Vm.Pill.IsIdle);Assert.Equal("No recent Codex activity",context.Vm.ActivityOverview);
+            await Send(ActivityKind.PromptSubmitted,"previous");
+            await Send(ActivityKind.PromptSubmitted,"current");
+            Assert.True(context.Vm.Pill.IsWorking);Assert.DoesNotContain("2 active",context.Vm.Pill.Text);Assert.Equal("1 active chat",context.Vm.ActivityOverview);
+            await Send(ActivityKind.Stop,"current");
+            for(var i=0;i<110 && context.Vm.Pill.IsWorking;i++) await Task.Delay(50);
+            Assert.False(context.Vm.Pill.IsWorking);Assert.False(context.Vm.HasCodexActivity);Assert.Equal("No active chats",context.Vm.ActivityOverview);
+            // A delayed tool hook from the previous turn must not reopen it.
+            await Send(ActivityKind.Activity,"previous");
+            Assert.False(context.Vm.Pill.IsWorking);Assert.DoesNotContain(notifications,x=>x.Kind==NotificationKind.Ready);
+            await Task.Delay(4500);Assert.True(context.Vm.Pill.IsIdle);await Task.Delay(300);Assert.Equal(68,window.Width);
+        }
+        finally {controller.Dispose();window.Close();}
     });
     [Fact] public async Task KeyboardNavigationIgnoresRemovedFilesTab() => await OnUi(async () =>
     {
