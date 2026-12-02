@@ -172,6 +172,47 @@ public class WorkspaceUiTests(Xunit.Abstractions.ITestOutputHelper outputLog)
         var saved = Assert.Single(await context.Store.SnippetsAsync()); Assert.Equal(text,saved.Value); Assert.True(saved.Pinned);
         window.Close();
     });
+    [Fact] public async Task OverflowingTasksOpenAFullEditorAndKeepTheirTextAndCompletion() => await OnUi(async () =>
+    {
+        await using var context = await Context.Create(); var vm = context.Vm;
+        vm.SelectedTab = 1; vm.Expanded = true;
+        vm.NewTaskText = "Buy milk"; await vm.AddTaskCommand.ExecuteAsync(null);
+        var task = Assert.Single(vm.VisibleTasks);
+        var window = new ShellWindow { DataContext = vm }; window.ShowState(true,false);
+        var root = (FrameworkElement)window.Content;
+        async Task Layout(double width = 520)
+        {
+            root.Measure(new Size(width,390)); root.Arrange(new Rect(0,0,width,390)); root.UpdateLayout();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        }
+        Button OpenButton() => Descendants<Button>(root).Single(button => button.Name == "OpenTaskButton" && ReferenceEquals(button.DataContext,task));
+        try
+        {
+            await Layout(); Assert.Equal(Visibility.Hidden,OpenButton().Visibility);
+            task.Text = string.Concat(Enumerable.Repeat("Read the full task with all its details. ",12));
+            await Layout(); Assert.Equal(Visibility.Visible,OpenButton().Visibility);
+            var open = OpenButton(); open.Command.Execute(open.CommandParameter);
+            await Layout(); Assert.True(vm.IsEditingTask); Assert.Same(task,vm.SelectedTask);
+            var body = (TextBox)window.FindName("TaskBody");
+            Assert.Equal(task.Text,body.Text); Assert.Equal(TextWrapping.Wrap,body.TextWrapping);
+            Assert.True(body.ActualWidth > 450); Assert.True(body.ActualHeight > 100);
+            const string text = " 0012\r\nRead all the details.\nZoë 雪\t ";
+            body.Text = text; task.Completed = true;
+            await vm.TaskListCommand.ExecuteAsync(null); await Layout();
+            Assert.False(vm.IsEditingTask); Assert.Null(vm.SelectedTask);
+            var saved = Assert.Single(await context.Store.TasksAsync());
+            Assert.Equal(text,saved.Text); Assert.True(saved.Completed);
+            vm.ShowCompleted = true; await Layout(); Assert.Equal(Visibility.Visible,OpenButton().Visibility);
+            task.Text = "Buy milk"; await Layout(); Assert.Equal(Visibility.Hidden,OpenButton().Visibility);
+            // The threshold follows the available row width, including a narrower display.
+            task.Text = new string('W',30); await Layout(); Assert.Equal(Visibility.Hidden,OpenButton().Visibility);
+            await Layout(360); Assert.Equal(Visibility.Visible,OpenButton().Visibility);
+            await Layout(); Assert.Equal(Visibility.Hidden,OpenButton().Visibility);
+            vm.OpenTaskCommand.Execute(task); await vm.QuickTaskCommand.ExecuteAsync(null);
+            Assert.False(vm.IsEditingTask);
+        }
+        finally { window.Close(); }
+    });
     private static IEnumerable<T> Descendants<T>(DependencyObject root) where T : DependencyObject
     {
         for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)

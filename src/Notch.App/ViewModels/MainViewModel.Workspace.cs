@@ -8,6 +8,8 @@ namespace Notch.App.ViewModels;
 public partial class MainViewModel
 {
     [ObservableProperty] private bool isEditingNote;
+    [ObservableProperty] private bool isEditingTask;
+    [ObservableProperty] private TaskEditor? selectedTask;
     [ObservableProperty] private bool isEditingSnippet;
     [ObservableProperty] private bool saveFailed;
     [ObservableProperty] private TaskEditor[] completedTasks = [];
@@ -55,10 +57,12 @@ public partial class MainViewModel
             SaveFailed = notes.Cast<AutosaveEditor>().Concat(snippets).Concat(todos).Any(x => x.SaveFailed);
     }
     [RelayCommand] private void OpenTool(string tab) { if (int.TryParse(tab, out var index) && index >= 0 && index < Tabs.Count) OpenTabRequested?.Invoke(index); }
-    [RelayCommand] private void QuickTask() { OpenTabRequested?.Invoke(1); FocusRequested?.Invoke("task"); }
+    [RelayCommand] private async Task QuickTask() { await TaskList(); if (IsEditingTask) return; OpenTabRequested?.Invoke(1); FocusRequested?.Invoke("task"); }
     [RelayCommand] private async Task QuickNote() { await NoteList(); OpenTabRequested?.Invoke(0); }
     [RelayCommand] private void OpenNote(NoteEditor? note) { if (note is null) return; SelectedNote = note; IsEditingNote = true; }
     [RelayCommand] private async Task NoteList() { if (SelectedNote is null || await SelectedNote.FlushAsync()) IsEditingNote = false; }
+    [RelayCommand] private void OpenTask(TaskEditor? task) { if (task is null) return; SelectedTask = task; IsEditingTask = true; FocusRequested?.Invoke("taskBody"); }
+    [RelayCommand] private async Task TaskList() { if (SelectedTask is null || await SelectedTask.FlushAsync()) { IsEditingTask = false; SelectedTask = null; } }
     [RelayCommand] private void EditSnippet(SnippetEditor? snippet) { if (snippet is null) return; SelectedSnippet = snippet; IsEditingSnippet = true; }
     [RelayCommand] private async Task SnippetList() { if (SelectedSnippet is null || await SelectedSnippet.FlushAsync()) IsEditingSnippet = false; }
     [RelayCommand] private void CopySavedSnippet(SnippetEditor? snippet)

@@ -100,7 +100,7 @@ public partial class ShellWindow : Window
     private void ViewChanged(object? sender, PropertyChangedEventArgs e)
     {
         if(DataContext is not MainViewModel vm) return;
-        if(e.PropertyName is nameof(vm.SelectedTab) or nameof(vm.IsEditingNote) or nameof(vm.IsEditingSnippet))
+        if(e.PropertyName is nameof(vm.SelectedTab) or nameof(vm.IsEditingNote) or nameof(vm.IsEditingTask) or nameof(vm.IsEditingSnippet))
         {
             // Avoid revealing a browser while its asynchronous navigation is still updating.
             if(vm.Expanded && !(vm.SelectedTab==2 && vm.MusicSection==1)) Motion.Reveal(PageHost);
@@ -137,10 +137,10 @@ public partial class ShellWindow : Window
     {
         if (transitioning || pendingFocus is null) return;
         if (DataContext is not MainViewModel { Expanded: true }) { pendingFocus=null; return; }
-        var field = pendingFocus switch { "task" => TaskInput, "note" => NoteTitle, "snippet" => SnippetTitle, "noteSearch" => NoteSearchField, "snippetSearch" => SnippetSearchField, _ => null };
+        var field = pendingFocus switch { "task" => TaskInput, "taskBody" => TaskBody, "note" => NoteTitle, "snippet" => SnippetTitle, "noteSearch" => NoteSearchField, "snippetSearch" => SnippetSearchField, _ => null };
         if (field is null || !field.IsVisible) { pendingFocus=null; return; }
         field.Focus();
-        if (pendingFocus != "task") field.SelectAll();
+        if (pendingFocus is not ("task" or "taskBody")) field.SelectAll();
         pendingFocus=null;
     }
     private void OpenMenu(Button owner, params MenuItem[] entries) => OpenMenu(owner, false, entries);
@@ -175,7 +175,16 @@ public partial class ShellWindow : Window
         var index = Array.IndexOf(vm.VisibleTasks,task);
         var up = ActionItem("Move up",vm.MoveTaskUpCommand,task); up.IsEnabled = !task.Completed && index > 0;
         var down = ActionItem("Move down",vm.MoveTaskDownCommand,task); down.IsEnabled = !task.Completed && index >= 0 && index < vm.VisibleTasks.Length-1;
-        OpenMenu((Button)sender,up,down,ActionItem("Delete task",vm.DeleteTaskCommand,task));
+        OpenMenu((Button)sender,ActionItem("Open full task",vm.OpenTaskCommand,task),up,down,ActionItem("Delete task",vm.DeleteTaskCommand,task));
+    }
+    private void TaskTextOverflowChanged(object sender, RoutedEventArgs e)
+    {
+        if (sender is not TextBox field || field.Parent is not Grid row) return;
+        var open = row.Children.OfType<Button>().FirstOrDefault(button => button.Name == "OpenTaskButton");
+        if (open is null) return;
+        // Keep the button's space reserved so showing it cannot change the overflow threshold.
+        open.Visibility = field.ExtentWidth > field.ViewportWidth + .5 || field.Text.IndexOfAny(['\r', '\n']) >= 0
+            ? Visibility.Visible : Visibility.Hidden;
     }
     public void SetTransitioning(bool value)
     {
